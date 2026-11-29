@@ -187,6 +187,7 @@ impl Transports {
     /// Binds the  transports.
     pub(crate) fn bind(
         configs: &[TransportConfig],
+        #[cfg(not(wasm_browser))] ip_socket_options: &netwatch::BindOptions,
         relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
@@ -220,7 +221,7 @@ impl Transports {
             ip_configs
         };
         #[cfg(not(wasm_browser))]
-        let ip = IpTransports::bind(ip_configs.into_iter(), metrics)?;
+        let ip = IpTransports::bind(ip_configs.into_iter(), metrics, ip_socket_options)?;
 
         let relay = configs
             .iter()
@@ -1327,9 +1328,13 @@ mod tests {
             let (sender, receiver) = RelaySender::bounded_for_test(capacity);
             let sender = TransportsSender {
                 #[cfg(not(wasm_browser))]
-                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
-                    .expect("test transports must bind")
-                    .create_sender(),
+                ip: IpTransports::bind(
+                    ip_configs,
+                    &EndpointMetrics::default(),
+                    &Default::default(),
+                )
+                .expect("test transports must bind")
+                .create_sender(),
                 relay: vec![sender],
                 custom: Vec::new(),
                 max_transmit_segments: NonZeroUsize::new(1).unwrap(),
@@ -1383,7 +1388,7 @@ mod tests {
         let metrics = EndpointMetrics::default();
         Transports {
             #[cfg(not(wasm_browser))]
-            ip: ip::IpTransports::bind(std::iter::empty(), &metrics).unwrap(),
+            ip: ip::IpTransports::bind(std::iter::empty(), &metrics, &Default::default()).unwrap(),
             relay: Vec::new(),
             custom,
             poll_recv_counter: 0,

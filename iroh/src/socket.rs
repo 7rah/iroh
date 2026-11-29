@@ -195,6 +195,9 @@ pub(crate) struct Options {
 
     /// The source of local network state, `None` watches the operating system.
     pub(crate) network_monitor: Option<Arc<dyn NetworkMonitor>>,
+    /// Applied to every IP socket when it is bound (see `Builder::configure_ip_sockets`).
+    #[cfg(not(wasm_browser))]
+    pub(crate) ip_socket_options: netwatch::BindOptions,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -889,6 +892,8 @@ impl EndpointInner {
             static_config,
             configured_addrs,
             network_monitor,
+            #[cfg(not(wasm_browser))]
+            ip_socket_options,
         } = opts;
 
         let address_lookup =
@@ -936,6 +941,8 @@ impl EndpointInner {
 
         let transports = Transports::bind(
             &transport_configs,
+            #[cfg(not(wasm_browser))]
+            &ip_socket_options,
             relay_actor_config,
             &metrics,
             shutdown_token.child_token(),
@@ -2181,6 +2188,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            ip_socket_options: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,
@@ -2598,6 +2606,7 @@ mod tests {
             metrics: Default::default(),
             hooks: Default::default(),
             path_selector: Arc::new(BiasedRttPathSelector::default()),
+            ip_socket_options: Default::default(),
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             static_config,

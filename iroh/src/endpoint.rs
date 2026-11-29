@@ -93,6 +93,8 @@ pub(crate) mod quic;
 #[cfg(not(wasm_browser))]
 pub use bind::{BindOpts, InvalidSocketAddr, ToSocketAddr};
 pub use hooks::{AfterHandshakeOutcome, BeforeConnectOutcome, EndpointHooks};
+#[cfg(not(wasm_browser))]
+pub use netwatch::{IpFamily, SocketRef};
 pub use network_monitor::{
     DefaultNetworkMonitor, LocalAddr, NetworkChange, NetworkMonitor, NetworkMonitorError,
     NetworkState,
@@ -156,6 +158,8 @@ pub struct Builder {
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
     network_monitor: Option<Arc<dyn NetworkMonitor>>,
+    #[cfg(not(wasm_browser))]
+    ip_socket_options: netwatch::BindOptions,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -225,6 +229,8 @@ impl Builder {
             crypto_provider: None,
             configured_addrs: Default::default(),
             network_monitor: None,
+            #[cfg(not(wasm_browser))]
+            ip_socket_options: Default::default(),
         }
     }
 
@@ -292,6 +298,8 @@ impl Builder {
             static_config,
             configured_addrs: self.configured_addrs,
             network_monitor: self.network_monitor,
+            #[cfg(not(wasm_browser))]
+            ip_socket_options: self.ip_socket_options,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -814,6 +822,22 @@ impl Builder {
     /// triggers firewall prompts).
     pub fn portmapper_config(mut self, config: PortmapperConfig) -> Self {
         self.portmapper_config = config;
+        self
+    }
+
+    /// Runs `configure` on every IP socket before it is bound, and again whenever the
+    /// socket is rebound.
+    ///
+    /// Use it for socket options iroh does not set itself, e.g. to pin the sockets to
+    /// one network interface (`IP_BOUND_IF` on Apple platforms, `SO_BINDTODEVICE` on
+    /// Linux) so that their traffic bypasses routes a VPN or a proxy in TUN mode
+    /// installed. An error returned by `configure` fails the bind.
+    #[cfg(not(wasm_browser))]
+    pub fn configure_ip_sockets(
+        mut self,
+        configure: impl Fn(SocketRef<'_>, IpFamily) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.ip_socket_options = netwatch::BindOptions::new().configure_socket(configure);
         self
     }
 
@@ -3486,6 +3510,38 @@ mod tests {
             .bind()
             .await?;
 
+        Ok(())
+    }
+
+    /// `configure_ip_sockets` runs once per bound IP socket, with its family, and an
+    /// error from it fails the bind.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_configure_ip_sockets() -> Result {
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let ep = Endpoint::builder(presets::Minimal)
+            .configure_ip_sockets(move |_socket, family| {
+                record.lock().unwrap().push(family);
+                Ok(())
+            })
+            .bind()
+            .await?;
+        let mut families = seen.lock().unwrap().clone();
+        families.sort_by_key(|f| *f == netwatch::IpFamily::V6);
+        assert_eq!(families.len(), ep.bound_sockets().len());
+        assert_eq!(families[0], netwatch::IpFamily::V4);
+        ep.close().await;
+
+        let res = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .configure_ip_sockets(|_, _| Err(io::Error::other("refused by test")))
+            .bind()
+            .await;
+        assert!(matches!(res, Err(BindError::Sockets { .. })));
         Ok(())
     }
 
