@@ -159,7 +159,7 @@ pub struct Builder {
     configured_addrs: BTreeSet<SocketAddr>,
     network_monitor: Option<Arc<dyn NetworkMonitor>>,
     #[cfg(not(wasm_browser))]
-    ip_socket_options: netwatch::BindOptions,
+    ip_socket_options: crate::socket::transports::IpSocketOptions,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -837,7 +837,26 @@ impl Builder {
         mut self,
         configure: impl Fn(SocketRef<'_>, IpFamily) -> std::io::Result<()> + Send + Sync + 'static,
     ) -> Self {
-        self.ip_socket_options = netwatch::BindOptions::new().configure_socket(configure);
+        self.ip_socket_options.bind = netwatch::BindOptions::new().configure_socket(configure);
+        self
+    }
+
+    /// Receives the UDP packets that arrive on the IP sockets with the QUIC fixed bit
+    /// (`0x40` of the first byte) cleared.
+    ///
+    /// iroh does not grease the fixed bit, so no QUIC packet it sends or accepts has it
+    /// cleared. This lets another protocol share iroh's sockets, and with them the NAT
+    /// mappings iroh's hole punching opened; [`Endpoint::send_non_quic`] sends its packets.
+    ///
+    /// `handler` is called on the receive path, with the packet and the address it came
+    /// from, once per packet (each segment of a GRO batch separately). It must not block.
+    /// iroh still sees these packets and drops them.
+    #[cfg(not(wasm_browser))]
+    pub fn non_quic_packets(
+        mut self,
+        handler: impl Fn(SocketAddr, &[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        self.ip_socket_options.non_quic = Some(Arc::new(handler));
         self
     }
 
@@ -1681,6 +1700,30 @@ impl Endpoint {
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> &EndpointMetrics {
         &self.inner.metrics
+    }
+
+    /// Sends packets of another protocol from the IP socket that carries QUIC packets to
+    /// `dst`, so they use the same NAT mappings. See [`Builder::non_quic_packets`].
+    ///
+    /// `contents` is one packet, or with `segment_size` several of that size (the last may
+    /// be shorter) sent at once, using segmentation offload where available. Every packet
+    /// must have the QUIC fixed bit (`0x40` of the first byte) cleared, or this fails with
+    /// [`std::io::ErrorKind::InvalidInput`]. It never waits: when the socket is busy it
+    /// fails with [`std::io::ErrorKind::WouldBlock`], and the packets are dropped.
+    #[cfg(not(wasm_browser))]
+    pub fn send_non_quic(
+        &self,
+        dst: SocketAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> std::io::Result<()> {
+        if self.is_closed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "endpoint closed",
+            ));
+        }
+        self.inner.send_non_quic(dst, contents, segment_size)
     }
 
     /// Adds transport addresses for a remote endpoint and tries to open a path to each of
@@ -2988,6 +3031,88 @@ mod tests {
 
         assert_eq!(&data, b"Hello, world!");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn non_quic_packets_share_the_sockets() -> Result {
+        use std::sync::Mutex;
+
+        type Seen = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
+        let bind = |seen: Seen| {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .non_quic_packets(move |from, packet| {
+                    seen.lock().unwrap().push((from, packet.to_vec()))
+                })
+                .bind()
+        };
+        let seen1 = Seen::default();
+        let seen2 = Seen::default();
+        let ep1 = bind(seen1.clone()).await?;
+        let ep2 = bind(seen2.clone()).await?;
+        let v4 = |ep: &Endpoint| {
+            ep.bound_sockets()
+                .into_iter()
+                .find(|a| a.is_ipv4())
+                .unwrap()
+        };
+        let addr1 = v4(&ep1);
+        let addr2 = v4(&ep2);
+
+        // A QUIC connection over the same sockets keeps working alongside.
+        let accept = tokio::spawn({
+            let ep2 = ep2.clone();
+            async move {
+                let conn = ep2.accept().await.anyerr()?.await.anyerr()?;
+                let (mut send, mut recv) = conn.accept_bi().await.anyerr()?;
+                let msg = recv.read_to_end(100).await.anyerr()?;
+                send.write_all(&msg).await.anyerr()?;
+                send.finish().anyerr()?;
+                conn.closed().await;
+                Ok::<_, Error>(())
+            }
+        });
+        let conn = ep1
+            .connect(EndpointAddr::new(ep2.id()).with_ip_addr(addr2), TEST_ALPN)
+            .await?;
+
+        ep1.send_non_quic(addr2, &[0x80, 1, 2, 3], None).anyerr()?;
+        // Two packets in one call, the last one shorter.
+        ep2.send_non_quic(addr1, &[0x00, 9, 9, 0x3f, 8], Some(3))
+            .anyerr()?;
+        let err = ep1.send_non_quic(addr2, &[0x40, 0], None).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "QUIC fixed bit set"
+        );
+
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"quic").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(100).await.anyerr()?, b"quic");
+
+        time::timeout(Duration::from_secs(5), async {
+            while seen1.lock().unwrap().len() < 2 || seen2.lock().unwrap().is_empty() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        assert_eq!(*seen2.lock().unwrap(), [(addr1, vec![0x80, 1, 2, 3])]);
+        assert_eq!(
+            *seen1.lock().unwrap(),
+            [(addr2, vec![0x00, 9, 9]), (addr2, vec![0x3f, 8])]
+        );
+
+        conn.close(0u32.into(), b"done");
+        accept.await.anyerr()??;
+        ep1.close().await;
+        ep2.close().await;
         Ok(())
     }
 

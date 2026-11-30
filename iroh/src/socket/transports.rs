@@ -34,7 +34,9 @@ use custom::{CustomEndpoint, CustomSender, CustomTransport};
 #[cfg(not(wasm_browser))]
 pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
-use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
+use self::ip::{IpNetworkChangeSender, IpTransports};
+#[cfg(not(wasm_browser))]
+pub(crate) use self::ip::{IpSocketOptions, IpTransportsSender};
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
 };
@@ -187,7 +189,7 @@ impl Transports {
     /// Binds the  transports.
     pub(crate) fn bind(
         configs: &[TransportConfig],
-        #[cfg(not(wasm_browser))] ip_socket_options: &netwatch::BindOptions,
+        #[cfg(not(wasm_browser))] ip_socket_options: &IpSocketOptions,
         relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
@@ -461,6 +463,12 @@ impl Transports {
     #[cfg(wasm_browser)]
     pub(crate) fn may_fragment(&self) -> bool {
         false
+    }
+
+    /// A sender over the IP sockets alone, for non-QUIC packets.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn create_ip_sender(&self) -> IpTransportsSender {
+        self.ip.create_sender()
     }
 
     pub(crate) fn create_sender(&self) -> TransportsSender {

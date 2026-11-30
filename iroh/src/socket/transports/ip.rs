@@ -16,12 +16,33 @@ use tracing::{debug, info, trace};
 use super::{RecvInfo, Transmit};
 use crate::metrics::{EndpointMetrics, SocketMetrics};
 
-#[derive(Debug)]
+/// The QUIC fixed bit (0x40 of the first byte). iroh disables greasing it, so every QUIC
+/// packet it sends or accepts has it set; packets with it cleared belong to the caller of
+/// `Builder::non_quic_packets`.
+pub(crate) const QUIC_FIXED_BIT: u8 = 0x40;
+
+/// Receives packets that arrived on an IP socket with the QUIC fixed bit cleared, with the
+/// address they came from.
+pub(crate) type NonQuicHandler = Arc<dyn Fn(SocketAddr, &[u8]) + Send + Sync>;
+
+/// How the IP sockets are set up beyond their address: socket options
+/// (`Builder::configure_ip_sockets`) and the receiver of non-QUIC packets
+/// (`Builder::non_quic_packets`).
+#[derive(Clone, Default, derive_more::Debug)]
+pub(crate) struct IpSocketOptions {
+    pub(crate) bind: netwatch::BindOptions,
+    #[debug("{}", if non_quic.is_some() { "Some(..)" } else { "None" })]
+    pub(crate) non_quic: Option<NonQuicHandler>,
+}
+
+#[derive(derive_more::Debug)]
 pub(crate) struct IpTransport {
     config: Config,
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
     metrics: Arc<SocketMetrics>,
+    #[debug(skip)]
+    non_quic: Option<NonQuicHandler>,
 }
 
 impl std::fmt::Display for IpTransport {
@@ -171,13 +192,14 @@ impl IpTransport {
     pub(crate) fn bind(
         config: Config,
         metrics: Arc<SocketMetrics>,
-        options: &netwatch::BindOptions,
+        options: &IpSocketOptions,
     ) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_with(addr, options.clone()).inspect_err(|err| {
-            debug!(%addr, "failed to bind: {err:#}");
-        })?;
+        let socket =
+            netwatch::UdpSocket::bind_with(addr, options.bind.clone()).inspect_err(|err| {
+                debug!(%addr, "failed to bind: {err:#}");
+            })?;
         let local_addr = socket.local_addr()?;
         debug!(%addr, %local_addr, "successfully bound");
         // Currently gets updated on manual rebind
@@ -189,6 +211,7 @@ impl IpTransport {
             socket: Arc::new(socket),
             local_addr,
             metrics,
+            non_quic: options.non_quic.clone(),
         })
     }
 
@@ -228,6 +251,11 @@ impl IpTransport {
                         SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port()).into(),
                     );
                 }
+                if let Some(handler) = &self.non_quic {
+                    dispatch_non_quic(handler, &bufs[..n], &metas[..n]);
+                }
+                // noq gets every segment, non-QUIC ones included: it ignores those (the
+                // fixed bit is not greased), so a GRO batch never needs to be rewritten.
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
@@ -266,7 +294,26 @@ impl IpTransport {
         IpSender {
             config: self.config,
             sender,
+            socket: self.socket.clone(),
             metrics: self.metrics.clone(),
+        }
+    }
+}
+
+/// Hands every segment of the received batches whose QUIC fixed bit is cleared to
+/// `handler`. A GRO batch holds segments of one sender and size, QUIC and non-QUIC
+/// alike, so each segment is checked.
+fn dispatch_non_quic(
+    handler: &NonQuicHandler,
+    bufs: &[io::IoSliceMut<'_>],
+    metas: &[noq_udp::RecvMeta],
+) {
+    for (buf, meta) in bufs.iter().zip(metas) {
+        let from = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
+        for segment in buf[..meta.len].chunks(meta.stride.max(1)) {
+            if segment.first().is_some_and(|b| b & QUIC_FIXED_BIT == 0) {
+                handler(from, segment);
+            }
         }
     }
 }
@@ -299,6 +346,8 @@ pub(super) struct IpSender {
     config: Config,
     #[pin]
     sender: UdpSender,
+    /// For the number of segments one send may carry.
+    socket: Arc<UdpSocket>,
     metrics: Arc<SocketMetrics>,
 }
 
@@ -319,6 +368,35 @@ impl IpSender {
     #[inline]
     fn canonical_addr(addr: SocketAddr) -> SocketAddr {
         SocketAddr::new(addr.ip().to_canonical(), addr.port())
+    }
+
+    /// Sends without waiting; `WouldBlock` when the socket is busy. Splits `contents` into
+    /// as many sends as the socket's segmentation offload requires (one per packet
+    /// without it): handed more segments than it supports, the OS would send them as one
+    /// datagram.
+    fn try_send(
+        &self,
+        dst: SocketAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        let segment = segment_size.unwrap_or(contents.len()).max(1);
+        let per_send = self.socket.max_gso_segments().get();
+        for batch in contents.chunks(segment.saturating_mul(per_send)) {
+            self.sender.try_send(&noq_udp::Transmit {
+                destination: Self::canonical_addr(dst),
+                ecn: None,
+                contents: batch,
+                segment_size: (batch.len() > segment).then_some(segment),
+                src_ip: None,
+            })?;
+        }
+        let bytes = contents.len() as u64;
+        match dst {
+            SocketAddr::V4(_) => self.metrics.send_ipv4.inc_by(bytes),
+            SocketAddr::V6(_) => self.metrics.send_ipv6.inc_by(bytes),
+        };
+        Ok(())
     }
 
     pub(super) fn poll_send(
@@ -359,7 +437,7 @@ impl IpSender {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct IpTransportsSender {
+pub(crate) struct IpTransportsSender {
     /// Stored sorted by prefix len
     v4: Vec<IpSender>,
     default_v4_index: Option<usize>,
@@ -369,6 +447,42 @@ pub(super) struct IpTransportsSender {
 }
 
 impl IpTransportsSender {
+    /// Sends non-QUIC packets (see `Endpoint::send_non_quic`) from the socket that would
+    /// carry QUIC packets to `dst`, without waiting.
+    pub(crate) fn try_send_non_quic(
+        &self,
+        dst: SocketAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        let segment = segment_size.unwrap_or(contents.len()).max(1);
+        if contents.is_empty() || contents.chunks(segment).any(|s| s[0] & QUIC_FIXED_BIT != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "every non-QUIC packet must have the QUIC fixed bit (0x40) cleared",
+            ));
+        }
+        let (senders, default) = match dst {
+            SocketAddr::V4(_) => (&self.v4, self.default_v4_index),
+            SocketAddr::V6(_) => (&self.v6, self.default_v6_index),
+        };
+        let sender = senders
+            .iter()
+            .find(|s| s.is_valid_send_addr(None, &dst))
+            .or_else(|| {
+                default
+                    .map(|i| &senders[i])
+                    .filter(|s| s.is_valid_default_addr(None, &dst))
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no IP socket can send to this address",
+                )
+            })?;
+        sender.try_send(dst, contents, segment_size)
+    }
+
     pub(super) fn v4_iter_mut(&mut self) -> impl Iterator<Item = &mut IpSender> {
         self.v4.iter_mut()
     }
@@ -420,7 +534,7 @@ impl IpTransports {
     pub(super) fn bind(
         configs: impl Iterator<Item = Config>,
         metrics: &EndpointMetrics,
-        options: &netwatch::BindOptions,
+        options: &IpSocketOptions,
     ) -> io::Result<Self> {
         let mut has_v4_default = false;
         let mut ip_v4 = Vec::new();
@@ -484,7 +598,56 @@ impl IpTransports {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// A GRO batch mixes QUIC and non-QUIC segments of one sender: only the non-QUIC
+    /// ones, each on its own, reach the handler, the short last one included.
+    #[test]
+    fn non_quic_segments_of_a_gro_batch() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler: NonQuicHandler = {
+            let seen = seen.clone();
+            Arc::new(move |from, packet: &[u8]| seen.lock().unwrap().push((from, packet.to_vec())))
+        };
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&[0x40, 1, 1, 1]); // QUIC short header
+        batch.extend_from_slice(&[0x80, 2, 2, 2]); // fixed bit cleared
+        batch.extend_from_slice(&[0xc0, 3, 3, 3]); // QUIC long header
+        batch.extend_from_slice(&[0x3f, 4]); // fixed bit cleared, short last segment
+        let mut other = [0x00u8, 5, 5];
+        let from: SocketAddr = "192.0.2.1:4433".parse().unwrap();
+        let mapped = SocketAddr::new(
+            match from.ip() {
+                IpAddr::V4(v4) => IpAddr::V6(v4.to_ipv6_mapped()),
+                ip => ip,
+            },
+            from.port(),
+        );
+        let mut metas = [noq_udp::RecvMeta::default(), noq_udp::RecvMeta::default()];
+        metas[0].addr = mapped;
+        metas[0].len = batch.len();
+        metas[0].stride = 4;
+        metas[1].addr = mapped;
+        metas[1].len = other.len();
+        metas[1].stride = other.len();
+        let bufs = [
+            io::IoSliceMut::new(&mut batch),
+            io::IoSliceMut::new(&mut other),
+        ];
+
+        dispatch_non_quic(&handler, &bufs, &metas);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (from, vec![0x80, 2, 2, 2]),
+                (from, vec![0x3f, 4]),
+                (from, vec![0x00, 5, 5]),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn test_bind_sorting() -> n0_error::Result {

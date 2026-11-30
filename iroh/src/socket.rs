@@ -195,9 +195,10 @@ pub(crate) struct Options {
 
     /// The source of local network state, `None` watches the operating system.
     pub(crate) network_monitor: Option<Arc<dyn NetworkMonitor>>,
-    /// Applied to every IP socket when it is bound (see `Builder::configure_ip_sockets`).
+    /// Applied to every IP socket when it is bound (see `Builder::configure_ip_sockets`
+    /// and `Builder::non_quic_packets`).
     #[cfg(not(wasm_browser))]
-    pub(crate) ip_socket_options: netwatch::BindOptions,
+    pub(crate) ip_socket_options: transports::IpSocketOptions,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -364,6 +365,9 @@ pub(crate) struct Socket {
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
+    /// Sends non-QUIC packets from the IP sockets (see `Endpoint::send_non_quic`).
+    #[cfg(not(wasm_browser))]
+    ip_sender: transports::IpTransportsSender,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -1009,6 +1013,8 @@ impl EndpointInner {
             home_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
+            #[cfg(not(wasm_browser))]
+            ip_sender: transports.create_ip_sender(),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1356,6 +1362,18 @@ impl EndpointInner {
             .send(ActorMessage::AddRemoteAddrs(addr))
             .await
             .ok();
+    }
+
+    /// Sends non-QUIC packets from the IP sockets. See [`crate::Endpoint::send_non_quic`].
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn send_non_quic(
+        &self,
+        dst: SocketAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        self.ip_sender
+            .try_send_non_quic(dst, contents, segment_size)
     }
 
     /// Fetches the [`RemoteInfo`] about a remote from the `RemoteStateActor`.
