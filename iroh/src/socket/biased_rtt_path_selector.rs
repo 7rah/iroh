@@ -4,6 +4,10 @@
 //! stickiness against flapping" behaviour and is what's installed when no custom
 //! selector is provided.
 
+// Exported from [`crate::endpoint::transports`] with the "unstable-custom-transports"
+// feature, so callers can bias their own transports.
+#![cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub, dead_code))]
+
 use std::{sync::Arc, time::Duration};
 
 use rustc_hash::FxHashMap;
@@ -39,7 +43,7 @@ enum TransportType {
 ///
 /// Used by [`BiasedRttPathSelector`] to bias path selection per address kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TransportBias {
+pub struct TransportBias {
     transport_type: TransportType,
     /// RTT bias in nanoseconds.  Negative values make this transport more preferred.
     rtt_bias: i128,
@@ -47,7 +51,7 @@ pub(crate) struct TransportBias {
 
 impl TransportBias {
     /// Creates a primary transport bias with no RTT advantage.
-    pub(crate) fn primary() -> Self {
+    pub fn primary() -> Self {
         Self {
             transport_type: TransportType::Primary,
             rtt_bias: 0,
@@ -55,7 +59,7 @@ impl TransportBias {
     }
 
     /// Creates a backup transport bias with no RTT advantage.
-    fn backup() -> Self {
+    pub fn backup() -> Self {
         Self {
             transport_type: TransportType::Backup,
             rtt_bias: 0,
@@ -63,14 +67,13 @@ impl TransportBias {
     }
 
     /// Adds an RTT advantage to this transport, making it more preferred.
-    pub(crate) fn with_rtt_advantage(mut self, advantage: Duration) -> Self {
+    pub fn with_rtt_advantage(mut self, advantage: Duration) -> Self {
         self.rtt_bias -= advantage.as_nanos() as i128;
         self
     }
 
     /// Adds an RTT disadvantage to this transport, making it less preferred.
-    #[cfg(all(test, feature = "unstable-custom-transports"))]
-    pub(crate) fn with_rtt_disadvantage(mut self, disadvantage: Duration) -> Self {
+    pub fn with_rtt_disadvantage(mut self, disadvantage: Duration) -> Self {
         self.rtt_bias += disadvantage.as_nanos() as i128;
         self
     }
@@ -87,7 +90,7 @@ impl TransportBias {
 /// (IPv6 has a 3ms RTT advantage), Relay is backup, custom transports are primary with
 /// no advantage.
 #[derive(Debug, Clone)]
-pub(crate) struct BiasedRttPathSelector {
+pub struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
 }
 
@@ -108,8 +111,7 @@ impl Default for BiasedRttPathSelector {
 
 impl BiasedRttPathSelector {
     /// Returns a new selector with the given bias added or updated for `kind`.
-    #[cfg(all(test, feature = "unstable-custom-transports"))]
-    pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
+    pub fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
         let mut map = (*self.biases).clone();
         map.insert(kind, bias);
         Self {

@@ -39,6 +39,7 @@ pub mod transports {
     //! </div>
 
     pub use super::socket::{
+        biased_rtt_path_selector::{BiasedRttPathSelector, TransportBias},
         remote_map::{PathSelection, PathSelectionContext, PathSelectionData, PathSelector},
         transports::{
             Addr, AddrKind, FourTuple, RecvInfo, Transmit,
