@@ -318,6 +318,12 @@ impl RemoteMap {
             .await
     }
 
+    pub(super) async fn add_remote_addrs(&mut self, addr: EndpointAddr) {
+        let EndpointAddr { id, addrs } = addr;
+        self.send_to_actor(id, RemoteStateMessage::AddAddrs(addrs))
+            .await
+    }
+
     pub(super) async fn add_connection(
         &mut self,
         remote: EndpointId,

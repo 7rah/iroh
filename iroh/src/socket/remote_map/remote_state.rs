@@ -367,6 +367,9 @@ impl RemoteStateActor {
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
             }
+            RemoteStateMessage::AddAddrs(addrs) => {
+                self.handle_msg_add_addrs(addrs);
+            }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
                 let info = RemoteInfo {
@@ -737,6 +740,17 @@ impl RemoteStateActor {
 
             // Record the new selected path in the path watcher.
             conn_state.path_state.record_selected(&selected);
+        }
+    }
+
+    /// Handles [`RemoteStateMessage::AddAddrs`].
+    fn handle_msg_add_addrs(&mut self, addrs: BTreeSet<TransportAddr>) {
+        let addrs: Vec<_> = to_transports_addr(self.state.endpoint_id, addrs).collect();
+        self.state
+            .paths
+            .insert_multiple(addrs.iter().cloned(), Source::App);
+        for addr in addrs {
+            self.open_path_on_all_conns(&transports::FourTuple::from_remote(addr));
         }
     }
 
@@ -1214,6 +1228,14 @@ pub(crate) enum RemoteStateMessage {
         BTreeSet<TransportAddr>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    /// Adds transport addresses for this remote and tries to open a path to each of them
+    /// on every existing connection.
+    ///
+    /// Unlike [`Self::ResolveRemote`], which only records addresses for connections still
+    /// to be made, this lets an established connection gain new paths, e.g. over a custom
+    /// transport. Only client-side connections open paths (as for holepunched ones).
+    #[debug("AddAddrs(..)")]
+    AddAddrs(BTreeSet<TransportAddr>),
     /// Returns information about the remote.
     ///
     /// This currently only includes a list of all known transport addresses for the remote.

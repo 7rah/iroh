@@ -1349,6 +1349,15 @@ impl EndpointInner {
         }
     }
 
+    /// Adds transport addresses for a remote and opens paths to them on its existing
+    /// connections. See [`crate::Endpoint::add_remote_addrs`].
+    pub(crate) async fn add_remote_addrs(&self, addr: EndpointAddr) {
+        self.actor_sender
+            .send(ActorMessage::AddRemoteAddrs(addr))
+            .await
+            .ok();
+    }
+
     /// Fetches the [`RemoteInfo`] about a remote from the `RemoteStateActor`.
     ///
     /// Returns `None` if no actor is running for the remote.
@@ -1398,6 +1407,8 @@ enum ActorMessage {
         EndpointAddr,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    #[debug("AddRemoteAddrs(..)")]
+    AddRemoteAddrs(EndpointAddr),
     #[debug("AddConnection(..)")]
     AddConnection(
         EndpointId,
@@ -1798,6 +1809,9 @@ impl Actor {
             }
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;
+            }
+            ActorMessage::AddRemoteAddrs(addr) => {
+                self.remote_map.add_remote_addrs(addr).await;
             }
             ActorMessage::AddConnection(remote, conn, tx) => {
                 self.remote_map.add_connection(remote, conn, tx).await;

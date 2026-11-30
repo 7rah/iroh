@@ -1683,6 +1683,24 @@ impl Endpoint {
         &self.inner.metrics
     }
 
+    /// Adds transport addresses for a remote endpoint and tries to open a path to each of
+    /// them on the connections that already exist to it.
+    ///
+    /// [`Endpoint::connect`] only uses the addresses it is given for the connection it
+    /// makes, and Address Lookup only runs while a remote has no working path. This lets a
+    /// long-lived connection gain paths learned later, for example a custom transport
+    /// address. Paths are only opened on connections where this endpoint is the client
+    /// (the side that called [`Endpoint::connect`]), as QUIC multipath requires; the
+    /// addresses are remembered for later connections either way.
+    ///
+    /// If the endpoint is closed, this does nothing.
+    pub async fn add_remote_addrs(&self, addr: impl Into<EndpointAddr>) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.add_remote_addrs(addr.into()).await
+    }
+
     /// Returns addressing information about a recently used remote endpoint.
     ///
     /// The returned [`RemoteInfo`] contains a list of all transport addresses for the remote

@@ -619,6 +619,83 @@ mod tests {
         Ok(())
     }
 
+    /// Only the IP addresses of `ep`.
+    fn ip_only_addr(ep: &Endpoint) -> EndpointAddr {
+        let addr = ep.addr();
+        EndpointAddr::from_parts(addr.id, addr.addrs.into_iter().filter(|a| a.is_ip()))
+    }
+
+    fn has_custom_path(conn: &crate::endpoint::Connection) -> bool {
+        conn.paths().iter().any(|p| p.remote_addr().is_custom())
+    }
+
+    /// A connection made over IP gains a custom transport path added afterwards, and
+    /// uses it when it is the better one.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_add_remote_addrs_opens_path_on_existing_connection() -> Result<()> {
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let custom_bias = TransportBias::primary().with_rtt_advantage(Duration::from_secs(10));
+        let config = EndpointConfig::default()
+            .with_ip()
+            .with_custom_bias(custom_bias);
+        let ep1 = endpoint_builder(s1, t1, config.clone()).bind().await?;
+        let ep2 = endpoint_builder(s2.clone(), t2, config).bind().await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        // Echo serves one stream per connection: the handshake alone proves the IP path.
+        let conn = ep1.connect(ip_only_addr(&ep2), ECHO_ALPN).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!has_custom_path(&conn), "custom address not known yet");
+
+        ep1.add_remote_addrs(custom_only_addr(s2.public())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !is_custom_selected(&conn) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .anyerr()?;
+        verify_echo(&conn, b"over custom").await?;
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// The server side of a connection cannot open paths: adding addresses there leaves
+    /// the connection as it is.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_add_remote_addrs_on_server_side_opens_nothing() -> Result<()> {
+        let network = TestNetwork::new();
+        let s1 = SecretKey::generate();
+        let s2 = SecretKey::generate();
+        let t1 = network.create_transport(s1.public())?;
+        let t2 = network.create_transport(s2.public())?;
+        let config = EndpointConfig::default().with_ip();
+        let ep1 = endpoint_builder(s1.clone(), t1, config.clone())
+            .bind()
+            .await?;
+        let ep2 = endpoint_builder(s2, t2, config).bind().await?;
+        let router = Router::builder(ep2.clone()).accept(ECHO_ALPN, Echo).spawn();
+
+        let conn = ep1.connect(ip_only_addr(&ep2), ECHO_ALPN).await?;
+
+        ep2.add_remote_addrs(custom_only_addr(s1.public())).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!has_custom_path(&conn));
+        verify_echo(&conn, b"still over ip").await?;
+
+        conn.close(0u32.into(), b"done");
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     /// Test that custom transport (primary) is selected over relay (backup).
     ///
     /// This test first connects using only the relay address, then reconnects with
