@@ -491,6 +491,11 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+        } else {
+            // The selected path may have been one of the closed connection's (e.g. a
+            // remote that restarted on a new port while its old connection lingered):
+            // no path event of the remaining connections would ever replace it.
+            self.select_path();
         }
     }
 
